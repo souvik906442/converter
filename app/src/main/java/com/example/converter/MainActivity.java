@@ -36,6 +36,8 @@ public class MainActivity extends Activity {
     LinearLayout fileList;
     Spinner fmtSpinner, unitSpinner, modeSpinner;
     int mode = 0;
+    long bundleLeft = 0;   // PDF/DOCX: বাকি সাইজ বাজেট (সহজ পাতার বাঁচানো জায়গা কঠিন পাতা পায়)
+    int pagesLeft = 0;
     EditText sizeEdit;
     Button convertBtn, shareBtn;
     final List<Uri> outUris = new ArrayList<>();
@@ -780,6 +782,10 @@ public class MainActivity extends Activity {
         final long perPage = bundle
                 ? ((target > 0 && mode != 1) ? Math.max(2000, (target - (fmt == FMT_DOCX ? 3500 : 1500)) / tot) : 0)
                 : target;
+        if (bundle && target > 0 && mode != 1) {
+            bundleLeft = Math.max(2000L * tot, target - (fmt == FMT_DOCX ? 3500 : 1500));
+            pagesLeft = tot;
+        } else { bundleLeft = 0; pagesLeft = 0; }
         final List<byte[]> pdfJpgs = new ArrayList<>();
         final List<int[]> pdfDims = new ArrayList<>();
         final int[] cnt = new int[3]; // saved, done, skipped
@@ -854,7 +860,10 @@ public class MainActivity extends Activity {
     int emit(Bitmap bm, int fmt, long target, String name, List<byte[]> pdfJpgs, List<int[]> dims) throws Exception {
         if (fmt == FMT_PDF || fmt == FMT_DOCX) {
             bm = flat(bm);
-            byte[] j = encodeFit(bm, FMT_JPG, target);
+            long per = target;
+            if (bundleLeft > 0) per = Math.max(2000L, bundleLeft / Math.max(1, pagesLeft));
+            byte[] j = encodeFit(bm, FMT_JPG, per);
+            if (bundleLeft > 0) { bundleLeft -= j.length; pagesLeft--; }
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(j, 0, j.length, o);
@@ -904,6 +913,20 @@ public class MainActivity extends Activity {
         return best;
     }
 
+    // ছোট করার সময় লেখা যেন ঝাপসা/ভাঙা না হয়: আধা আধা করে নামিয়ে শেষে ঠিক মাপে আনে (area-average-এর কাছাকাছি)
+    Bitmap scaleDown(Bitmap src, int nw, int nh) {
+        Bitmap cur = src;
+        while (cur.getWidth() / 2 >= nw && cur.getHeight() / 2 >= nh) {
+            Bitmap h = Bitmap.createScaledBitmap(cur, cur.getWidth() / 2, cur.getHeight() / 2, true);
+            if (cur != src) cur.recycle();
+            cur = h;
+        }
+        if (cur.getWidth() == nw && cur.getHeight() == nh) return cur;
+        Bitmap r = Bitmap.createScaledBitmap(cur, nw, nh, true);
+        if (cur != src) cur.recycle();
+        return r;
+    }
+
     // Fit into target bytes while keeping visual quality: quality never drops below QMIN;
     // if that is still too big, the pixel size is reduced (estimated from size ratio) instead.
     byte[] encodeFit(Bitmap src, int fmt, long target) {
@@ -934,7 +957,7 @@ public class MainActivity extends Activity {
                 scale *= f;
                 int nw = (int) Math.round(src.getWidth() * scale), nh = (int) Math.round(src.getHeight() * scale);
                 if (nw < 32 || nh < 32) break;
-                Bitmap n = Bitmap.createScaledBitmap(src, nw, nh, true);
+                Bitmap n = scaleDown(src, nw, nh);
                 if (own) bmp.recycle();
                 bmp = n;
                 own = true;
