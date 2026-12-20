@@ -615,12 +615,12 @@ public class PassportActivity extends Activity {
             float d = den[i];
             float[] c = {Color.red(p), Color.green(p), Color.blue(p)};
             if (t > 0f && d > 0.01f) {
-                float fr = fc[0][i] / d, fg = fc[1][i] / d, fb = fc[2][i] / d;
+                float fr = fc[0][i] / d, fgc = fc[1][i] / d, fb = fc[2][i] / d;
                 // ভেতরটা গাঢ় (চুল) হলে কিনারা আরও কালোর দিকে টানি, যে রঙই লেগে থাকুক
-                float lum = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                float lum = 0.299f * fr + 0.587f * fgc + 0.114f * fb;
                 float dk = (lum < 90f) ? 0.7f : 1f;
                 c[0] = c[0] * (1f - t) + fr * dk * t;
-                c[1] = c[1] * (1f - t) + fg * dk * t;
+                c[1] = c[1] * (1f - t) + fgc * dk * t;
                 c[2] = c[2] * (1f - t) + fb * dk * t;
             }
             int r = Math.round(c[0] * a + br * (1f - a));
