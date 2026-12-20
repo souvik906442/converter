@@ -862,7 +862,7 @@ public class MainActivity extends Activity {
             bm = flat(bm);
             long per = target;
             if (bundleLeft > 0) per = Math.max(2000L, bundleLeft / Math.max(1, pagesLeft));
-            byte[] j = encodeFit(bm, FMT_JPG, per);
+            byte[] j = encodeFit(bm, FMT_JPG, per, 25);
             if (bundleLeft > 0) { bundleLeft -= j.length; pagesLeft--; }
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -929,8 +929,12 @@ public class MainActivity extends Activity {
 
     // Fit into target bytes while keeping visual quality: quality never drops below QMIN;
     // if that is still too big, the pixel size is reduced (estimated from size ratio) instead.
-    byte[] encodeFit(Bitmap src, int fmt, long target) {
-        final int QMIN = 55;
+    byte[] encodeFit(Bitmap src, int fmt, long target) { return encodeFit(src, fmt, target, 40); }
+
+    // qmin: এর নিচে quality নামানোর আগে ছবির pixel কমানো হয়।
+    // ডকুমেন্ট/লেখার পাতায় কম quality + বেশি pixel, বেশি quality + কম pixel-এর চেয়ে স্পষ্ট দেখায়, তাই PDF/DOCX-এ qmin কম।
+    byte[] encodeFit(Bitmap src, int fmt, long target, int qmin) {
+        final int QMIN = qmin;
         if (fmt != FMT_PNG) {
             byte[] first = comp(src, fmt, target <= 0 ? 90 : 92);
             if (target <= 0 || first.length <= target) return first;
