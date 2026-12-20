@@ -25,4 +25,6 @@ android {
 dependencies {
     // পাসপোর্ট ট্যাবের অফলাইন ব্যাকগ্রাউন্ড রিমুভ (মডেল অ্যাপের ভেতরেই থাকে)
     implementation 'com.google.mlkit:segmentation-selfie:16.0.0-beta5'
+    // ভালো মানের অফলাইন মডেল চালানোর জন্য (silueta.onnx)
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
 }
