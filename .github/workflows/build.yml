@@ -11,6 +11,7 @@ jobs:
         run: |
           mkdir -p app/src/main/assets
           curl -L --fail -o app/src/main/assets/silueta.onnx https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx
+          curl -L --fail -o app/src/main/assets/hd.onnx https://huggingface.co/OwlMaster/AllFilesRope/resolve/main/realesr-general-x4v3.onnx
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
