@@ -7,6 +7,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Download silueta model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L --fail -o app/src/main/assets/silueta.onnx https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
