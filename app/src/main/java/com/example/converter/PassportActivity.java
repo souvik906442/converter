@@ -32,6 +32,10 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
+
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.segmentation.Segmentation;
 import com.google.mlkit.vision.segmentation.Segmenter;
@@ -46,6 +50,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.util.Collections;
 import java.util.function.IntConsumer;
 
 /** পাসপোর্ট সাইজ ফটো: ক্রপ + ব্যাকগ্রাউন্ড (সাদা / আকাশি) + একটা ফটো বা A4 শিট সেভ */
@@ -68,16 +73,17 @@ public class PassportActivity extends Activity {
     boolean is35 = true, sky = false;
     int copies = 21;
     Segmenter segmenter;
+    OrtEnvironment ortEnv;       // ভালো মডেল (silueta, ONNX) — না চললে ML Kit
+    OrtSession ortSession;
+    boolean ortFailed;
     Bitmap srcMask;           // পুরো ছবির mask (grayscale)
     boolean segRunning, segFailed, pendingCrop;
     int segGen = 0;
     int edge = 50;            // 0..100, কিনারা কতটা ভেতরে টানবে
-    boolean online = false;   // true হলে remove.bg API
+    boolean online = false;
     boolean maskIsAlpha = false;
-    EditText keyEdit;
     Uri lastUri;          // সবশেষ সেভ করা ফাইল (শেয়ারের জন্য)
     String lastMime;
-    LinearLayout keyBox;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -88,7 +94,7 @@ public class PassportActivity extends Activity {
 
         segmenter = Segmentation.getClient(new SelfieSegmenterOptions.Builder()
                 .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build());
-        online = getSharedPreferences("pp", MODE_PRIVATE).getBoolean("online", !BuildConfig.REMOVEBG_KEY.isEmpty());
+        online = false;   // remove.bg বন্ধ হয়ে গেছে, তাই সবসময় অফলাইন (ফোনে)
 
         FrameLayout frame = new FrameLayout(this);
         frame.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
@@ -164,25 +170,7 @@ public class PassportActivity extends Activity {
         c3.addView(box, blp);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
         mlp.topMargin = dp(10);
-        c3.addView(seg("অফলাইন (ফোনে)", "অনলাইন (remove.bg)", online ? 1 : 0, idx -> {
-            online = (idx == 1);
-            keyBox.setVisibility(online ? View.VISIBLE : View.GONE);
-            getSharedPreferences("pp", MODE_PRIVATE).edit().putBoolean("online", online).apply();
-        }), mlp);
-        keyBox = new LinearLayout(this);
-        keyBox.setOrientation(LinearLayout.VERTICAL);
-        keyEdit = new EditText(this);
-        keyEdit.setHint("remove.bg API key");
-        keyEdit.setSingleLine(true);
-        keyEdit.setTextColor(Color.WHITE);
-        keyEdit.setHintTextColor(0x88FFFFFF);
-        String savedKey = getSharedPreferences("pp", MODE_PRIVATE).getString("key", "");
-        keyEdit.setText(savedKey.isEmpty() ? BuildConfig.REMOVEBG_KEY : savedKey);
-        if (!BuildConfig.REMOVEBG_KEY.isEmpty()) keyEdit.setVisibility(View.GONE); // key বিল্ডের ভেতরেই আছে
-        keyBox.addView(keyEdit);
-        keyBox.addView(body(BuildConfig.REMOVEBG_KEY.isEmpty() ? "remove.bg/api থেকে ফ্রি key নাও (মাসে ৫০টা)। ইন্টারনেট লাগবে।" : "remove.bg key বিল্ডে বসানো আছে। ইন্টারনেট লাগবে।", 12));
-        keyBox.setVisibility(online ? View.VISIBLE : View.GONE);
-        c3.addView(keyBox);
+        c3.addView(body("ব্যাকগ্রাউন্ড ফোনেই আলাদা হবে — ইন্টারনেট বা key লাগবে না।", 12));
         cropBtn = btn("ক্রপ করো ➜ ব্যাকগ্রাউন্ড বদলাও", 0xFF8E2DE2, 0xFFE100FF);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.topMargin = dp(10);
@@ -292,6 +280,7 @@ public class PassportActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         if (segmenter != null) segmenter.close();
+        try { if (ortSession != null) ortSession.close(); } catch (Exception ignored) { }
     }
 
     // ---------- সাইজ ----------
@@ -357,6 +346,69 @@ public class PassportActivity extends Activity {
                 ? Bitmap.createScaledBitmap(bmp, Math.round(bmp.getWidth() * 1024f / m),
                         Math.round(bmp.getHeight() * 1024f / m), true)
                 : bmp;
+        // আগে ভালো মডেল (silueta); কোনো কারণে না চললে ML Kit
+        new Thread(() -> {
+            Bitmap om = null;
+            try { om = onnxMask(small); } catch (Throwable t) { om = null; }
+            final Bitmap fm = om;
+            runOnUiThread(() -> {
+                if (gen != segGen) return;
+                if (fm != null) {
+                    srcMask = fm;
+                    segRunning = false;
+                    spin.setVisibility(View.GONE);
+                    if (pendingCrop) onCrop();
+                } else {
+                    runMlKit(small, gen);
+                }
+            });
+        }).start();
+    }
+
+    /** silueta (U2-Net ছোট সংস্করণ) দিয়ে mask — কিনারা অনেক মসৃণ, চুলও ভালো আসে */
+    synchronized Bitmap onnxMask(Bitmap small) {
+        if (ortFailed) return null;
+        try {
+            if (ortSession == null) {
+                byte[] model = readBytes(getAssets().open("silueta.onnx"));
+                ortEnv = OrtEnvironment.getEnvironment();
+                ortSession = ortEnv.createSession(model, new OrtSession.SessionOptions());
+            }
+            final int S = 320;
+            Bitmap in = Bitmap.createScaledBitmap(small, S, S, true);
+            int[] px = new int[S * S];
+            in.getPixels(px, 0, S, 0, 0, S, S);
+            float[] data = new float[3 * S * S];
+            for (int i = 0; i < S * S; i++) {
+                int c = px[i];
+                data[i] = (Color.red(c) / 255f - 0.485f) / 0.229f;
+                data[S * S + i] = (Color.green(c) / 255f - 0.456f) / 0.224f;
+                data[2 * S * S + i] = (Color.blue(c) / 255f - 0.406f) / 0.225f;
+            }
+            String inName = ortSession.getInputNames().iterator().next();
+            float[] m = new float[S * S];
+            try (OnnxTensor t = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(data), new long[]{1, 3, S, S});
+                 OrtSession.Result res = ortSession.run(Collections.singletonMap(inName, t))) {
+                float[][][][] o = (float[][][][]) res.get(0).getValue();
+                for (int y = 0; y < S; y++) System.arraycopy(o[0][0][y], 0, m, y * S, S);
+            }
+            float mn = Float.MAX_VALUE, mx = -Float.MAX_VALUE;
+            for (float v : m) { if (v < mn) mn = v; if (v > mx) mx = v; }
+            float rg = Math.max(1e-6f, mx - mn);
+            int[] gp = new int[S * S];
+            for (int i = 0; i < S * S; i++) {
+                int g = Math.round(Math.max(0f, Math.min(1f, (m[i] - mn) / rg)) * 255f);
+                gp[i] = 0xFF000000 | (g << 16) | (g << 8) | g;
+            }
+            Bitmap mb = Bitmap.createBitmap(gp, S, S, Bitmap.Config.ARGB_8888);
+            return Bitmap.createScaledBitmap(mb, small.getWidth(), small.getHeight(), true);
+        } catch (Throwable t) {
+            ortFailed = true;
+            return null;
+        }
+    }
+
+    void runMlKit(final Bitmap small, final int gen) {
         segmenter.process(InputImage.fromBitmap(small, 0))
                 .addOnSuccessListener(mk -> {
                     if (gen != segGen) return;
@@ -392,10 +444,6 @@ public class PassportActivity extends Activity {
             toast("আগে ছবি বাছাই করো");
             return;
         }
-        if (online) {
-            onlineCrop();
-            return;
-        }
         if (!segRunning && srcMask == null && !segFailed) {
             startSegmentation(source);
             pendingCrop = true;
@@ -421,101 +469,11 @@ public class PassportActivity extends Activity {
                 mb.getPixels(px, 0, w, 0, 0, w, h);
                 mask = new float[w * h];
                 for (int i = 0; i < px.length; i++) mask[i] = ((px[i] >> 16) & 0xFF) / 255f;
+                // মডেলের mask ছোট (২৫৬px) তাই কিনারা এবড়োখেবড়ো; আসল ছবির কিনারা ধরে মসৃণ করি
+                mask = guidedRefine(cropped, mask, w, h);
             }
         }
         cropDone();
-    }
-
-    // ---------- অনলাইন (remove.bg) ----------
-    void onlineCrop() {
-        // বিল্ডে বসানো key থাকলে সেটাই (কমা দিয়ে একাধিক key চলবে), না থাকলে ঘরে লেখা key
-        final boolean embedded = !BuildConfig.REMOVEBG_KEY.isEmpty();
-        final String keyRaw = embedded ? BuildConfig.REMOVEBG_KEY : keyEdit.getText().toString().trim();
-        final String[] keys = keyRaw.split("[,;\\s]+");
-        if (keyRaw.isEmpty() || keys.length == 0) {
-            toast("আগে remove.bg API key বসাও");
-            return;
-        }
-        if (!embedded) getSharedPreferences("pp", MODE_PRIVATE).edit().putString("key", keyRaw).apply();
-        final Bitmap bmp = cropView.getCrop(photoW(), photoH());
-        if (bmp == null) return;
-        spin.setVisibility(View.VISIBLE);
-        cropBtn.setEnabled(false);
-        new Thread(() -> {
-            float[] m = null;
-            String err = null;
-            // শেষবার যে key চলেছিল সেখান থেকে শুরু; কোটা শেষ (402) / লিমিট (429) / key অচল (403) হলে পরেরটা
-            int start = getSharedPreferences("pp", MODE_PRIVATE).getInt("kidx", 0);
-            if (start < 0 || start >= keys.length) start = 0;
-            for (int n = 0; n < keys.length; n++) {
-                int i = (start + n) % keys.length;
-                try {
-                    m = removeBgMask(bmp, keys[i]);
-                    getSharedPreferences("pp", MODE_PRIVATE).edit().putInt("kidx", i).apply();
-                    err = null;
-                    break;
-                } catch (Exception e) {
-                    err = (e.getMessage() != null) ? e.getMessage() : e.getClass().getSimpleName();
-                    boolean next = err.startsWith("HTTP 402") || err.startsWith("HTTP 403") || err.startsWith("HTTP 429");
-                    if (!next) break;
-                    err = err + " (সব key চেষ্টা করা হয়েছে)";
-                }
-            }
-            final float[] fm = m;
-            final String fe = err;
-            runOnUiThread(() -> {
-                spin.setVisibility(View.GONE);
-                cropBtn.setEnabled(true);
-                if (fm == null) {
-                    toast("অনলাইন ব্যর্থ: " + fe);
-                    return;
-                }
-                cropped = bmp;
-                mask = fm;
-                maskIsAlpha = true;
-                cropDone();
-            });
-        }).start();
-    }
-
-    /** ক্রপ করা ছবি remove.bg-তে পাঠিয়ে alpha থেকে mask বানায় */
-    float[] removeBgMask(Bitmap bmp, String key) throws Exception {
-        ByteArrayOutputStream jb = new ByteArrayOutputStream();
-        bmp.compress(Bitmap.CompressFormat.JPEG, 95, jb);
-        byte[] jpg = jb.toByteArray();
-        String boundary = "----pp" + System.currentTimeMillis();
-        String nl = "\r\n";
-        HttpURLConnection con = (HttpURLConnection) new URL("https://api.remove.bg/v1.0/removebg").openConnection();
-        con.setConnectTimeout(20000);
-        con.setReadTimeout(60000);
-        con.setDoOutput(true);
-        con.setRequestMethod("POST");
-        con.setRequestProperty("X-Api-Key", key);
-        con.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-        try (OutputStream os = con.getOutputStream()) {
-            os.write(("--" + boundary + nl + "Content-Disposition: form-data; name=\"size\"" + nl + nl + "auto" + nl).getBytes("UTF-8"));
-            os.write(("--" + boundary + nl + "Content-Disposition: form-data; name=\"format\"" + nl + nl + "png" + nl).getBytes("UTF-8"));
-            os.write(("--" + boundary + nl + "Content-Disposition: form-data; name=\"image_file\"; filename=\"photo.jpg\"" + nl
-                    + "Content-Type: image/jpeg" + nl + nl).getBytes("UTF-8"));
-            os.write(jpg);
-            os.write((nl + "--" + boundary + "--" + nl).getBytes("UTF-8"));
-        }
-        int code = con.getResponseCode();
-        if (code != 200) {
-            String body = new String(readBytes(con.getErrorStream()), "UTF-8");
-            Matcher mt = Pattern.compile("\"title\"\\s*:\\s*\"([^\"]*)\"").matcher(body);
-            throw new Exception("HTTP " + code + (mt.find() ? ": " + mt.group(1) : ""));
-        }
-        byte[] png = readBytes(con.getInputStream());
-        Bitmap res = BitmapFactory.decodeByteArray(png, 0, png.length);
-        if (res == null) throw new Exception("রেজাল্ট পড়া যায়নি");
-        int w = bmp.getWidth(), h = bmp.getHeight();
-        if (res.getWidth() != w || res.getHeight() != h) res = Bitmap.createScaledBitmap(res, w, h, true);
-        int[] px = new int[w * h];
-        res.getPixels(px, 0, w, 0, 0, w, h);
-        float[] m = new float[w * h];
-        for (int i = 0; i < px.length; i++) m[i] = ((px[i] >>> 24) & 0xFF) / 255f;
-        return m;
     }
 
     byte[] readBytes(InputStream is) throws Exception {
@@ -535,6 +493,71 @@ public class PassportActivity extends Activity {
         resultCard.setVisibility(View.VISIBLE);
         clampCopies();
         sv.post(() -> sv.smoothScrollTo(0, resultCard.getTop()));
+    }
+
+    /** Guided filter: mask-এর কিনারা ছবির আসল কিনারা (চুল, কাঁধ) ধরে মসৃণ করে */
+    float[] guidedRefine(Bitmap photo, float[] p, int w, int h) {
+        int n = w * h;
+        int[] px = new int[n];
+        photo.getPixels(px, 0, w, 0, 0, w, h);
+        float[] I = new float[n];
+        for (int i = 0; i < n; i++) {
+            int c = px[i];
+            I[i] = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f;
+        }
+        int r = Math.max(6, Math.round(Math.min(w, h) * 0.02f));
+        float eps = 4e-4f;
+        float[] mI = box(I, w, h, r);
+        float[] mP = box(p, w, h, r);
+        float[] ii = new float[n], ip = new float[n];
+        for (int i = 0; i < n; i++) { ii[i] = I[i] * I[i]; ip[i] = I[i] * p[i]; }
+        float[] mII = box(ii, w, h, r);
+        float[] mIP = box(ip, w, h, r);
+        float[] a = new float[n], b = new float[n];
+        for (int i = 0; i < n; i++) {
+            float var = mII[i] - mI[i] * mI[i];
+            float cov = mIP[i] - mI[i] * mP[i];
+            a[i] = cov / (var + eps);
+            b[i] = mP[i] - a[i] * mI[i];
+        }
+        float[] mA = box(a, w, h, r);
+        float[] mB = box(b, w, h, r);
+        float[] out = new float[n];
+        for (int i = 0; i < n; i++) {
+            float v = mA[i] * I[i] + mB[i];
+            out[i] = Math.max(0f, Math.min(1f, v));
+        }
+        return out;
+    }
+
+    /** box blur (গড়), কিনারায় সীমা ধরে */
+    float[] box(float[] src, int w, int h, int r) {
+        float[] tmp = new float[w * h];
+        float[] out = new float[w * h];
+        for (int y = 0; y < h; y++) {
+            double sum = 0;
+            int base = y * w;
+            int lo = 0, hi = Math.min(r, w - 1);
+            for (int x = lo; x <= hi; x++) sum += src[base + x];
+            for (int x = 0; x < w; x++) {
+                int a = Math.max(0, x - r), z = Math.min(w - 1, x + r);
+                tmp[base + x] = (float) (sum / (z - a + 1));
+                if (x + r + 1 <= w - 1) sum += src[base + x + r + 1];
+                if (x - r >= 0) sum -= src[base + x - r];
+            }
+        }
+        for (int x = 0; x < w; x++) {
+            double sum = 0;
+            int hi = Math.min(r, h - 1);
+            for (int y = 0; y <= hi; y++) sum += tmp[y * w + x];
+            for (int y = 0; y < h; y++) {
+                int a = Math.max(0, y - r), z = Math.min(h - 1, y + r);
+                out[y * w + x] = (float) (sum / (z - a + 1));
+                if (y + r + 1 <= h - 1) sum += tmp[(y + r + 1) * w + x];
+                if (y - r >= 0) sum -= tmp[(y - r) * w + x];
+            }
+        }
+        return out;
     }
 
     float[] resizeMask(float[] src, int sw, int sh, int dw, int dh) {
@@ -558,19 +581,52 @@ public class PassportActivity extends Activity {
 
     Bitmap composite(Bitmap fg, float[] mk, int bg) {
         int w = fg.getWidth(), h = fg.getHeight();
-        int[] px = new int[w * h];
+        int n = w * h;
+        int[] px = new int[n];
         fg.getPixels(px, 0, w, 0, 0, w, h);
         int br = Color.red(bg), bgG = Color.green(bg), bb = Color.blue(bg);
         float lo = 0.2f + 0.6f * edge / 100f;
-        for (int i = 0; i < px.length; i++) {
+        float[] al = new float[n];
+        float[] outside = new float[n];
+        for (int i = 0; i < n; i++) {
             float a = maskIsAlpha ? mk[i] : (mk[i] - lo) / 0.3f;
             a = Math.max(0f, Math.min(1f, a));
             if (!maskIsAlpha) a = a * a * (3f - 2f * a);   // কিনারা একটু মসৃণ
+            al[i] = a;
+            outside[i] = 1f - a;
+        }
+        // কিনারার হলদে/পুরনো ব্যাকগ্রাউন্ডের রঙ সরাই: কিনারার পিক্সেলে ভেতরের (চুল/কাঁধ/মুখ) রঙ বসাই
+        float[] near = box(outside, w, h, 6);
+        float[] deepOut = box(outside, w, h, 10);
+        float[] deep = new float[n];
+        for (int i = 0; i < n; i++) deep[i] = deepOut[i] < 0.003f ? 1f : 0f;
+        float[] den = box(deep, w, h, 16);
+        float[][] fc = new float[3][];
+        for (int k = 0; k < 3; k++) {
+            float[] v = new float[n];
+            int sh = 16 - 8 * k;                 // R=16, G=8, B=0
+            for (int i = 0; i < n; i++) v[i] = ((px[i] >> sh) & 0xFF) * deep[i];
+            fc[k] = box(v, w, h, 16);
+        }
+        for (int i = 0; i < n; i++) {
             int p = px[i];
-            int r = (int) (Color.red(p) * a + br * (1f - a));
-            int g = (int) (Color.green(p) * a + bgG * (1f - a));
-            int bl = (int) (Color.blue(p) * a + bb * (1f - a));
-            px[i] = Color.rgb(r, g, bl);
+            float a = al[i];
+            float t = Math.min(1f, near[i] * 6f);
+            float d = den[i];
+            float[] c = {Color.red(p), Color.green(p), Color.blue(p)};
+            if (t > 0f && d > 0.01f) {
+                float fr = fc[0][i] / d, fg = fc[1][i] / d, fb = fc[2][i] / d;
+                // ভেতরটা গাঢ় (চুল) হলে কিনারা আরও কালোর দিকে টানি, যে রঙই লেগে থাকুক
+                float lum = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                float dk = (lum < 90f) ? 0.7f : 1f;
+                c[0] = c[0] * (1f - t) + fr * dk * t;
+                c[1] = c[1] * (1f - t) + fg * dk * t;
+                c[2] = c[2] * (1f - t) + fb * dk * t;
+            }
+            int r = Math.round(c[0] * a + br * (1f - a));
+            int g = Math.round(c[1] * a + bgG * (1f - a));
+            int bl = Math.round(c[2] * a + bb * (1f - a));
+            px[i] = Color.rgb(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, bl)));
         }
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
     }

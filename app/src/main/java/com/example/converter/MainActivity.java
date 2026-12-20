@@ -893,32 +893,56 @@ public class MainActivity extends Activity {
         return o.toByteArray();
     }
 
+    // Binary search the highest quality in [lo, hi] that fits target. null if even lo is too big.
+    byte[] bestQuality(Bitmap bmp, int fmt, long target, int lo, int hi) {
+        byte[] best = null;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            byte[] t = comp(bmp, fmt, mid);
+            if (t.length <= target) { best = t; lo = mid + 1; } else hi = mid - 1;
+        }
+        return best;
+    }
+
+    // Fit into target bytes while keeping visual quality: quality never drops below QMIN;
+    // if that is still too big, the pixel size is reduced (estimated from size ratio) instead.
     byte[] encodeFit(Bitmap src, int fmt, long target) {
+        final int QMIN = 55;
+        if (fmt != FMT_PNG) {
+            byte[] first = comp(src, fmt, target <= 0 ? 90 : 92);
+            if (target <= 0 || first.length <= target) return first;
+        }
         Bitmap bmp = src;
         boolean own = false;
+        double scale = 1.0;
         try {
-            for (int i = 0; i < 12; i++) {
+            for (int i = 0; i < 14; i++) {
+                byte[] atMin;
                 if (fmt == FMT_PNG) {
-                    byte[] b = comp(bmp, FMT_PNG, 100);
-                    if (target <= 0 || b.length <= target) return b;
+                    atMin = comp(bmp, FMT_PNG, 100);
+                    if (atMin.length <= target) return atMin;
                 } else {
-                    byte[] b = comp(bmp, fmt, target <= 0 ? 90 : 92);
-                    if (target <= 0 || b.length <= target) return b;
-                    int lo = 5, hi = 92;
-                    byte[] best = null;
-                    while (lo <= hi) {
-                        int mid = (lo + hi) / 2;
-                        byte[] t = comp(bmp, fmt, mid);
-                        if (t.length <= target) { best = t; lo = mid + 1; } else hi = mid - 1;
-                    }
+                    byte[] best = bestQuality(bmp, fmt, target, QMIN, 92);
                     if (best != null) return best;
+                    atMin = comp(bmp, fmt, QMIN);
                 }
-                int nw = (int) (bmp.getWidth() * 0.8), nh = (int) (bmp.getHeight() * 0.8);
-                if (nw < 16 || nh < 16) break;
-                Bitmap n = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                // size scales roughly with pixel count -> linear factor = sqrt(ratio)
+                double ratio = (double) target / Math.max(1, atMin.length);
+                double f = Math.sqrt(ratio) * 0.96;
+                if (f > 0.92) f = 0.92;
+                if (f < 0.5) f = 0.5;
+                scale *= f;
+                int nw = (int) Math.round(src.getWidth() * scale), nh = (int) Math.round(src.getHeight() * scale);
+                if (nw < 32 || nh < 32) break;
+                Bitmap n = Bitmap.createScaledBitmap(src, nw, nh, true);
                 if (own) bmp.recycle();
                 bmp = n;
                 own = true;
+            }
+            // last resort: allow lower quality on the smallest size
+            if (fmt != FMT_PNG) {
+                byte[] best = bestQuality(bmp, fmt, target, 5, QMIN - 1);
+                if (best != null) return best;
             }
             return comp(bmp, fmt, fmt == FMT_PNG ? 100 : 5);
         } finally {
