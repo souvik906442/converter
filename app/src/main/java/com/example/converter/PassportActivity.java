@@ -35,6 +35,8 @@ import android.widget.Toast;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.NodeInfo;
+import ai.onnxruntime.TensorInfo;
 
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.segmentation.Segmentation;
@@ -76,6 +78,9 @@ public class PassportActivity extends Activity {
     OrtEnvironment ortEnv;       // ভালো মডেল (silueta, ONNX) — না চললে ML Kit
     OrtSession ortSession;
     boolean ortFailed;
+    OrtSession hdSession;        // HD (AI upscale) মডেল
+    boolean hdFailed;
+    Bitmap hdPhoto;              // HD করা ছবি (থাকলে "১টা ফটো সেভ"-এ এটা যায়)
     Bitmap srcMask;           // পুরো ছবির mask (grayscale)
     boolean segRunning, segFailed, pendingCrop;
     int segGen = 0;
@@ -138,6 +143,14 @@ public class PassportActivity extends Activity {
             startActivityForResult(i, 2);
         });
         c1.addView(pick);
+        Button gallery = btn("🖼 গ্যালারি / অন্য অ্যাপ থেকে ছবি বাছাই করো", 0xFF11998E, 0xFF38EF7D);
+        gallery.setOnClickListener(v -> {
+            Intent g = new Intent(Intent.ACTION_GET_CONTENT);
+            g.addCategory(Intent.CATEGORY_OPENABLE);
+            g.setType("image/*");
+            startActivityForResult(Intent.createChooser(g, "ছবি কোথা থেকে বাছবে?"), 2);
+        });
+        c1.addView(gallery);
         root.addView(c1);
 
         // --- সাইজ
@@ -231,6 +244,16 @@ public class PassportActivity extends Activity {
         stepper.addView(plus, new LinearLayout.LayoutParams(dp(64), -2));
         resultCard.addView(stepper);
 
+        Button hdBtn = btn("✨ HD করো (AI upscale)", 0xFF7F00FF, 0xFFE100FF);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
+        hlp.topMargin = dp(14);
+        hdBtn.setLayoutParams(hlp);
+        hdBtn.setOnClickListener(v -> doHd());
+        resultCard.addView(hdBtn);
+        TextView hdNote = body("HD করলে ছবি ৪ গুণ বড় ও পরিষ্কার হয়। শুধু \"১টা ফটো সেভ\"-এ HD ছবি যায়; A4 শিট নির্দিষ্ট মাপেই থাকে।", 12);
+        hdNote.setPadding(0, dp(4), 0, 0);
+        resultCard.addView(hdNote);
+
         // সারি ১: ১টা ফটো (JPG) | A4 শিট (JPG)
         LinearLayout saveRow = new LinearLayout(this);
         Button saveOne = btn("১টা ফটো সেভ", 0xFF11998E, 0xFF38EF7D);
@@ -281,6 +304,7 @@ public class PassportActivity extends Activity {
         super.onDestroy();
         if (segmenter != null) segmenter.close();
         try { if (ortSession != null) ortSession.close(); } catch (Exception ignored) { }
+        try { if (hdSession != null) hdSession.close(); } catch (Exception ignored) { }
     }
 
     // ---------- সাইজ ----------
@@ -575,6 +599,7 @@ public class PassportActivity extends Activity {
 
     void refreshResult() {
         if (cropped == null) return;
+        hdPhoto = null;
         finalPhoto = (mask == null) ? cropped : composite(cropped, mask, sky ? SKY : Color.WHITE);
         resultView.setImageBitmap(finalPhoto);
     }
@@ -631,6 +656,104 @@ public class PassportActivity extends Activity {
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
     }
 
+    // ---------- HD (AI upscale) ----------
+    void doHd() {
+        if (finalPhoto == null) return;
+        final Bitmap p = finalPhoto;
+        status.setText("HD করা হচ্ছে… একটু সময় লাগবে");
+        new Thread(() -> {
+            Bitmap r = null;
+            try { r = aiUpscale(p); } catch (Throwable t) { r = null; }
+            final boolean ai = r != null;
+            if (r == null) {
+                try { r = Bitmap.createScaledBitmap(p, p.getWidth() * 3, p.getHeight() * 3, true); }
+                catch (Throwable t) { r = null; }
+            }
+            final Bitmap res = r;
+            runOnUiThread(() -> {
+                if (res == null) { status.setText("HD করা যায়নি"); return; }
+                if (p != finalPhoto) return;   // এর মধ্যে ছবি বদলে গেছে
+                hdPhoto = res;
+                resultView.setImageBitmap(res);
+                status.setText(ai ? "HD হয়েছে (" + res.getWidth() + "×" + res.getHeight() + ") — এখন \"১টা ফটো সেভ\" চাপো"
+                        : "AI মডেল চলেনি, সাধারণ ৩x বড় করা হয়েছে (" + res.getWidth() + "×" + res.getHeight() + ")");
+            });
+        }).start();
+    }
+
+    /** Real-ESRGAN (compact) ONNX দিয়ে টাইল ধরে upscale। না চললে null */
+    synchronized Bitmap aiUpscale(Bitmap src) {
+        if (hdFailed) return null;
+        try {
+            OrtEnvironment env = OrtEnvironment.getEnvironment();
+            if (hdSession == null) {
+                byte[] model = readBytes(getAssets().open("hd.onnx"));
+                hdSession = env.createSession(model, new OrtSession.SessionOptions());
+            }
+            String inName = hdSession.getInputNames().iterator().next();
+            int T = 128;
+            NodeInfo ni = hdSession.getInputInfo().get(inName);
+            if (ni != null && ni.getInfo() instanceof TensorInfo) {
+                long[] sh = ((TensorInfo) ni.getInfo()).getShape();
+                if (sh.length == 4 && sh[2] > 0 && sh[3] > 0) {
+                    if (sh[2] != sh[3]) throw new IllegalStateException("non-square input");
+                    T = (int) sh[2];
+                }
+            }
+            final int pad = Math.min(10, T / 4);
+            final int C = T - 2 * pad;
+            final int W = src.getWidth(), H = src.getHeight();
+            int[] px = new int[W * H];
+            src.getPixels(px, 0, W, 0, 0, W, H);
+            int s = 0;
+            int[] out = null;
+            int OW = 0;
+            for (int cy = 0; cy < H; cy += C) {
+                for (int cx = 0; cx < W; cx += C) {
+                    float[] data = new float[3 * T * T];
+                    for (int ty = 0; ty < T; ty++) {
+                        int sy = Math.max(0, Math.min(H - 1, cy - pad + ty));
+                        for (int tx = 0; tx < T; tx++) {
+                            int sx = Math.max(0, Math.min(W - 1, cx - pad + tx));
+                            int c = px[sy * W + sx];
+                            int i = ty * T + tx;
+                            data[i] = Color.red(c) / 255f;
+                            data[T * T + i] = Color.green(c) / 255f;
+                            data[2 * T * T + i] = Color.blue(c) / 255f;
+                        }
+                    }
+                    try (OnnxTensor t = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), new long[]{1, 3, T, T});
+                         OrtSession.Result res = hdSession.run(Collections.singletonMap(inName, t))) {
+                        float[][][][] o = (float[][][][]) res.get(0).getValue();
+                        if (out == null) {
+                            s = o[0][0].length / T;
+                            if (s < 1) throw new IllegalStateException("bad scale");
+                            OW = W * s;
+                            out = new int[OW * H * s];
+                        }
+                        int cw = Math.min(C, W - cx), ch = Math.min(C, H - cy);
+                        for (int yy = 0; yy < ch * s; yy++) {
+                            int oy = pad * s + yy;
+                            int row = (cy * s + yy) * OW + cx * s;
+                            for (int xx = 0; xx < cw * s; xx++) {
+                                int ox = pad * s + xx;
+                                int r = Math.round(Math.max(0f, Math.min(1f, o[0][0][oy][ox])) * 255f);
+                                int g = Math.round(Math.max(0f, Math.min(1f, o[0][1][oy][ox])) * 255f);
+                                int b = Math.round(Math.max(0f, Math.min(1f, o[0][2][oy][ox])) * 255f);
+                                out[row + xx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                            }
+                        }
+                    }
+                }
+            }
+            if (out == null) return null;
+            return Bitmap.createBitmap(out, OW, H * s, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            hdFailed = true;
+            return null;
+        }
+    }
+
     // ---------- A4 শিট ----------
     Bitmap buildSheet(Bitmap photo, int n) {
         int w = photo.getWidth(), h = photo.getHeight();
@@ -660,7 +783,7 @@ public class PassportActivity extends Activity {
     // ---------- সেভ ----------
     void saveOne() {
         if (finalPhoto == null) return;
-        toastSaved(saveJpeg(finalPhoto, "passport_" + System.currentTimeMillis()));
+        toastSaved(saveJpeg(hdPhoto != null ? hdPhoto : finalPhoto, "passport_" + System.currentTimeMillis()));
     }
 
     void saveSheet() {
