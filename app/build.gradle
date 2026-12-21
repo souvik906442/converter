@@ -27,4 +27,6 @@ dependencies {
     implementation 'com.google.mlkit:segmentation-selfie:16.0.0-beta5'
     // ভালো মানের অফলাইন মডেল চালানোর জন্য (silueta.onnx)
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
+    // PDF পাতা আলাদা/সাজানো/ঘোরানো (আসল লেখা অক্ষত রেখে)
+    implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
 }

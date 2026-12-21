@@ -10,7 +10,7 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** উপরের ট্যাব বার: Converter | পাসপোর্ট ফটো */
+/** উপরের ট্যাব বার: কনভার্ট | পাসপোর্ট | স্ক্যান | PDF টুলস */
 final class TabBar {
     private TabBar() { }
 
@@ -27,13 +27,14 @@ final class TabBar {
         rlp.bottomMargin = (int) (14 * d);
         row.setLayoutParams(rlp);
 
-        String[] labels = {"🔄 Converter", "🪪 পাসপোর্ট ফটো"};
-        for (int i = 0; i < 2; i++) {
+        String[] labels = {"🔄 কনভার্ট", "🪪 পাসপোর্ট", "📷 স্ক্যান", "📑 PDF"};
+        final Class<?>[] targets = {MainActivity.class, PassportActivity.class, ScanActivity.class, PdfToolsActivity.class};
+        for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             TextView t = new TextView(a);
             t.setText(labels[i]);
             t.setGravity(Gravity.CENTER);
-            t.setTextSize(14);
+            t.setTextSize(12.5f);
             t.setTypeface(Typeface.DEFAULT_BOLD);
             t.setPadding(0, (int) (10 * d), 0, (int) (10 * d));
             if (i == selected) {
@@ -47,8 +48,15 @@ final class TabBar {
             }
             t.setOnClickListener(v -> {
                 if (idx == selected) return;
-                if (selected == 0) a.startActivity(new Intent(a, PassportActivity.class));
-                else a.finish();
+                Intent it = new Intent(a, targets[idx]);
+                if (idx == 0) {
+                    // মূল Converter পর্দা সামনে আনো, ওপরের সব বন্ধ
+                    it.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    a.startActivity(it);
+                } else {
+                    a.startActivity(it);
+                    if (selected != 0) a.finish();
+                }
                 a.overridePendingTransition(0, 0);
             });
             row.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
